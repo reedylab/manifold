@@ -1454,6 +1454,11 @@ function renderSettings(){
         <label>Bridge Port</label>
         <input type="text" id="set-bridge-port" value="${settings.bridge_port||""}" placeholder="8080">
       </div>
+      <div class="setting-field">
+        <label>Filler Loop</label>
+        <label class="scraper-toggle"><input type="checkbox" id="set-filler-loop" ${settings.filler_loop_enabled==="true"?"checked":""}><span class="slider"></span></label>
+        <span class="field-hint">Keeps a branded "Starting soon..." HLS stream continuously encoding in the background for channels in FFmpeg stream mode. Only needed if you use FFmpeg mode; wastes CPU otherwise.</span>
+      </div>
     </div>`;
   } else if(currentSettingsSub === "integrations"){
     title.textContent = "Integrations";
@@ -2460,6 +2465,8 @@ $("#save-settings").addEventListener("click", async ()=>{
   if(exportStrategy) payload.export_strategy = exportStrategy.value;
   const exportPath = $("#set-export-path");
   if(exportPath) payload.export_local_path = exportPath.value;
+  const fillerLoop = $("#set-filler-loop");
+  if(fillerLoop) payload.filler_loop_enabled = fillerLoop.checked ? "true" : "false";
 
   await apiPost("/settings", payload);
   settings = await api("/settings");

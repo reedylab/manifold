@@ -19,6 +19,7 @@ async def lifespan(app: FastAPI):
     from manifold.scheduler import start_scheduler
     from manifold.services.bump_manager import BumpManager
     from manifold.services.filler_loop import start_filler_loop
+    from manifold.config import get_setting
     from sqlalchemy import text, inspect
 
     setup_logging()
@@ -81,7 +82,8 @@ async def lifespan(app: FastAPI):
 
     start_scheduler(None)
     BumpManager.scan()
-    start_filler_loop()
+    if get_setting("filler_loop_enabled", "false") == "true":
+        start_filler_loop()
 
     yield
     # ── Shutdown ──
