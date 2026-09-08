@@ -25,6 +25,7 @@ SETTING_KEYS = [
     "vpn_auto_rotate_minutes", "vpn_scheduled_rotate_time",
     "export_strategy", "export_local_path",
     "jellyfin_xmltv_path",
+    "filler_loop_enabled",
 ]
 
 
@@ -150,6 +151,8 @@ def get_settings():
         result["export_strategy"] = "url"
     if result.get("export_local_path") is None:
         result["export_local_path"] = ""
+    if not result.get("filler_loop_enabled"):
+        result["filler_loop_enabled"] = "false"
     result["pg_host"] = cfg.PG_HOST
     result["pg_port"] = cfg.PG_PORT
     result["pg_db"] = cfg.PG_DB
@@ -161,6 +164,12 @@ def save_settings(data: dict = Body(default={})):
     for key in SETTING_KEYS:
         if key in data:
             set_setting(key, str(data[key]))
+    if "filler_loop_enabled" in data:
+        from manifold.services.filler_loop import start_filler_loop, stop_filler_loop
+        if str(data["filler_loop_enabled"]) == "true":
+            start_filler_loop()
+        else:
+            stop_filler_loop()
     return {"ok": True}
 
 
