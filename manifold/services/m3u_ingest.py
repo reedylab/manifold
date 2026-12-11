@@ -57,6 +57,74 @@ def _extract_clean_title(extinf_line: str, fallback: str = "Unknown") -> str:
     return clean or fallback
 
 
+def _parse_m3u_entries(text: str, source_name: str) -> list[tuple]:
+    """Parse raw M3U text into (title, url, extinf_line, tvg_id, tvg_logo)
+    tuples — the common shape the rest of ingest_source works with,
+    regardless of where the entries actually came from."""
+    entries = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if ln.startswith("#EXTINF:"):
+            channel_title = _extract_clean_title(ln, source_name)
+            i += 1
+            if i >= len(lines):
+                break
+            channel_url = lines[i].strip()
+            if not channel_url or channel_url.startswith("#"):
+                i += 1
+                continue
+            tvg_id = _extract_tvg_id(ln)
+            tvg_logo = _extract_tvg_logo(ln)
+            entries.append((channel_title, channel_url, ln, tvg_id, tvg_logo))
+        i += 1
+    return entries
+
+
+def _fetch_xtream_entries(base_url: str, username: str, password: str) -> list[tuple]:
+    """Pull the channel list via the Xtream Codes JSON API instead of the
+    plain M3U-text endpoint (get.php) — some panels firewall get.php
+    specifically (anti-scraping) while leaving player_api.php and actual
+    stream delivery open. Returns the same (title, url, extinf_line, tvg_id,
+    tvg_logo) tuple shape _parse_m3u_entries produces, by synthesizing a
+    group-title-bearing EXTINF-like string from the category name so
+    _compute_tags's existing group-title extraction works unchanged."""
+    base_url = base_url.rstrip("/")
+    api = f"{base_url}/player_api.php"
+    auth = {"username": username, "password": password}
+
+    cat_resp = requests.get(api, params={**auth, "action": "get_live_categories"},
+                             headers={"User-Agent": USER_AGENT}, timeout=30)
+    cat_resp.raise_for_status()
+    try:
+        cat_map = {c["category_id"]: c.get("category_name", "") for c in cat_resp.json()}
+    except (ValueError, TypeError, KeyError):
+        cat_map = {}
+
+    streams_resp = requests.get(api, params={**auth, "action": "get_live_streams"},
+                                 headers={"User-Agent": USER_AGENT}, timeout=60)
+    streams_resp.raise_for_status()
+    streams = streams_resp.json()
+    if not isinstance(streams, list):
+        raise ValueError(f"Unexpected get_live_streams response: {streams!r:.200}")
+
+    entries = []
+    for s in streams:
+        stream_id = s.get("stream_id")
+        if stream_id is None:
+            continue
+        name = (s.get("name") or "").strip() or f"Channel {stream_id}"
+        channel_url = f"{base_url}/live/{username}/{password}/{stream_id}.ts"
+        tvg_id = s.get("epg_channel_id") or None
+        tvg_logo = s.get("stream_icon") or None
+        category_name = cat_map.get(s.get("category_id"), "")
+        extinf_line = (f'#EXTINF:-1 group-title="{category_name}",{name}'
+                       if category_name else f'#EXTINF:-1,{name}')
+        entries.append((name, channel_url, extinf_line, tvg_id, tvg_logo))
+    return entries
+
+
 def _compute_tags(
     extinf_line: str,
     title: str,
@@ -136,12 +204,18 @@ class M3uIngestService:
                     "channel_count": r.channel_count or 0,
                     "last_ingested_at": r.last_ingested_at.isoformat() if r.last_ingested_at else None,
                     "created_at": r.created_at.isoformat() if r.created_at else None,
+                    "source_type": r.source_type or "m3u",
+                    "xtream_username": r.xtream_username,
+                    "xtream_password": r.xtream_password,
+                    "max_concurrent_streams": r.max_concurrent_streams or 1,
                 }
                 for r in rows
             ]
 
     @staticmethod
-    def add_source(name: str, url: str) -> dict:
+    def add_source(name: str, url: str, source_type: str = "m3u",
+                    xtream_username: str | None = None,
+                    xtream_password: str | None = None) -> dict:
         with get_session() as session:
             existing = session.query(M3uSource).filter_by(url=url).first()
             if existing:
@@ -150,6 +224,9 @@ class M3uIngestService:
                 id=str(uuid.uuid4()),
                 name=name,
                 url=url,
+                source_type=source_type if source_type == "xtream_api" else "m3u",
+                xtream_username=xtream_username,
+                xtream_password=xtream_password,
                 created_at=datetime.utcnow(),
             )
             session.add(source)
@@ -281,25 +358,31 @@ class M3uIngestService:
             source_name = source.name
             source_url = source.url
             auto_activate = bool(source.auto_activate)
+            source_type = source.source_type or "m3u"
+            xtream_username = source.xtream_username
+            xtream_password = source.xtream_password
 
-        logger.info("Ingesting M3U source: %s (%s, auto_activate=%s)",
-                     source_name, source_url, auto_activate)
+        logger.info("Ingesting M3U source: %s (%s, auto_activate=%s, type=%s)",
+                     source_name, source_url, auto_activate, source_type)
 
-        # Fetch the playlist — local file or remote URL
+        # Fetch the channel list — local M3U file, remote M3U URL, or the
+        # Xtream JSON API (some panels firewall the plain M3U-text endpoint
+        # while leaving the JSON API and actual stream delivery open).
         try:
-            if source_url.startswith("/") or source_url.startswith("file://"):
+            if source_type == "xtream_api":
+                entries = _fetch_xtream_entries(source_url, xtream_username, xtream_password)
+            elif source_url.startswith("/") or source_url.startswith("file://"):
                 file_path = source_url.replace("file://", "")
                 with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                     text = f.read()
+                entries = _parse_m3u_entries(text, source_name)
             else:
                 r = requests.get(source_url, headers={"User-Agent": USER_AGENT}, timeout=30)
                 r.raise_for_status()
-                text = r.text
+                entries = _parse_m3u_entries(r.text, source_name)
         except Exception as e:
-            logger.error("Failed to fetch playlist %s: %s", source_url, e)
+            logger.error("Failed to fetch channel list for %s: %s", source_url, e)
             return {"error": str(e), "channels": 0}
-
-        lines = text.splitlines()
 
         # Get or create capture
         with get_session() as session:
@@ -315,27 +398,8 @@ class M3uIngestService:
                 session.flush()
             capture_id = capture.id
 
-        # Parse all EXTINF entries from the playlist
-        entries = []
-        i = 0
-        while i < len(lines):
-            ln = lines[i].strip()
-            if ln.startswith("#EXTINF:"):
-                channel_title = _extract_clean_title(ln, source_name)
-                i += 1
-                if i >= len(lines):
-                    break
-                channel_url = lines[i].strip()
-                if not channel_url or channel_url.startswith("#"):
-                    i += 1
-                    continue
-                tvg_id = _extract_tvg_id(ln)
-                tvg_logo = _extract_tvg_logo(ln)
-                entries.append((channel_title, channel_url, ln, tvg_id, tvg_logo))
-            i += 1
-
         if not entries:
-            logger.warning("No EXTINF entries found in %s", source_url)
+            logger.warning("No channel entries found for %s", source_url)
             with get_session() as session:
                 source = session.query(M3uSource).filter_by(id=source_id).first()
                 if source:

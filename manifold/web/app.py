@@ -70,6 +70,18 @@ async def lifespan(app: FastAPI):
             if "auto_activate" not in m3u_cols:
                 conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN auto_activate BOOLEAN DEFAULT FALSE NOT NULL"))
                 conn.commit()
+            if "max_concurrent_streams" not in m3u_cols:
+                conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN max_concurrent_streams INTEGER DEFAULT 1 NOT NULL"))
+                conn.commit()
+            if "source_type" not in m3u_cols:
+                conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN source_type VARCHAR DEFAULT 'm3u' NOT NULL"))
+                conn.commit()
+            if "xtream_username" not in m3u_cols:
+                conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN xtream_username VARCHAR"))
+                conn.commit()
+            if "xtream_password" not in m3u_cols:
+                conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN xtream_password VARCHAR"))
+                conn.commit()
 
         if "epg" in tables:
             epg_cols = [c["name"] for c in insp.get_columns("epg")]

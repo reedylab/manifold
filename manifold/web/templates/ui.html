@@ -463,23 +463,53 @@
           <input type="text" id="add-source-name" placeholder="My Playlist">
         </div>
         <div class="setting-field">
-          <label>Playlist URL or File Path</label>
-          <div style="display:flex;gap:6px">
-            <input type="text" id="add-source-url" placeholder="https://... or /path/to/file.m3u" style="flex:1">
-            <button class="btn btn-sm" id="add-source-browse" type="button">Browse</button>
+          <label>Source Type</label>
+          <select id="add-source-type" class="filter-status" style="width:100%">
+            <option value="m3u">M3U Playlist URL or File</option>
+            <option value="xtream_api">Xtream Codes API (username/password)</option>
+          </select>
+          <span class="field-hint">Use Xtream Codes API if the playlist URL (get.php) is blocked but your login still works — pulls the channel list via the JSON API instead.</span>
+        </div>
+        <div id="add-source-m3u-fields">
+          <div class="setting-field">
+            <label>Playlist URL or File Path</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" id="add-source-url" placeholder="https://... or /path/to/file.m3u" style="flex:1">
+              <button class="btn btn-sm" id="add-source-browse" type="button">Browse</button>
+            </div>
+          </div>
+          <div id="file-browser" class="file-browser hidden">
+            <div class="file-browser-path" id="fb-path">/</div>
+            <div class="file-browser-list" id="fb-list"></div>
           </div>
         </div>
-        <div id="file-browser" class="file-browser hidden">
-          <div class="file-browser-path" id="fb-path">/</div>
-          <div class="file-browser-list" id="fb-list"></div>
+        <div id="add-source-xtream-fields" class="hidden">
+          <div class="setting-field">
+            <label>Server URL</label>
+            <input type="text" id="add-source-xtream-url" placeholder="http://server.example.com:port">
+          </div>
+          <div class="setting-field">
+            <label>Username</label>
+            <input type="text" id="add-source-xtream-username" placeholder="Username">
+          </div>
+          <div class="setting-field">
+            <label>Password</label>
+            <input type="text" id="add-source-xtream-password" placeholder="Password">
+          </div>
         </div>
         <div class="setting-field">
           <label>Stream Mode</label>
           <select id="add-source-stream-mode" class="filter-status" style="width:100%">
             <option value="passthrough">Passthrough — emit source URL directly (no manifold proxy)</option>
-            <option value="proxy">Proxy — download segments locally (zero-loss, injects auth headers)</option>
+            <option value="proxy">Proxy — poll an HLS playlist, download segments locally (zero-loss, injects auth headers)</option>
+            <option value="relay">Relay — continuous raw stream, no HLS playlist upstream (e.g. Xtream /live/.../id.ts)</option>
             <option value="ffmpeg">FFmpeg — transcode pipeline with filler + overlays</option>
           </select>
+        </div>
+        <div class="setting-field">
+          <label>Max Concurrent Streams</label>
+          <input type="number" id="add-source-max-concurrent" min="1" value="1" style="width:100%">
+          <span class="field-hint">How many streams this source can serve at once. Most single-connection subscriptions should leave this at 1 — a second connection doesn't error cleanly, it kills the first.</span>
         </div>
         <div class="setting-field">
           <label class="toggle-label">

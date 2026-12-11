@@ -144,9 +144,14 @@ def list_m3u_sources():
 def add_m3u_source(data: dict = Body(default={})):
     name = data.get("name", "").strip()
     url = data.get("url", "").strip()
+    source_type = data.get("source_type", "m3u")
+    xtream_username = (data.get("xtream_username") or "").strip() or None
+    xtream_password = (data.get("xtream_password") or "").strip() or None
     if not name or not url:
         return JSONResponse({"error": "name and url required"}, status_code=400)
-    result = M3uIngestService.add_source(name, url)
+    if source_type == "xtream_api" and not (xtream_username and xtream_password):
+        return JSONResponse({"error": "username and password required for Xtream API sources"}, status_code=400)
+    result = M3uIngestService.add_source(name, url, source_type, xtream_username, xtream_password)
     if "error" in result:
         return JSONResponse(result, status_code=409)
     return result
@@ -173,6 +178,17 @@ def update_m3u_source(source_id: str, data: dict = Body(default={})):
             if not url:
                 return JSONResponse({"error": "url cannot be empty"}, status_code=400)
             source.url = url
+        if "source_type" in data and data["source_type"] in ("m3u", "xtream_api"):
+            source.source_type = data["source_type"]
+        if "xtream_username" in data:
+            source.xtream_username = (data.get("xtream_username") or "").strip() or None
+        if "xtream_password" in data:
+            source.xtream_password = (data.get("xtream_password") or "").strip() or None
+        if "max_concurrent_streams" in data:
+            try:
+                source.max_concurrent_streams = max(1, int(data["max_concurrent_streams"]))
+            except (TypeError, ValueError):
+                pass
     return {"ok": True}
 
 

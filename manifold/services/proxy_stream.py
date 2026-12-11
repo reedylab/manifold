@@ -374,24 +374,193 @@ class ProxyStream:
                         total // 1024, dt, total * 8 / dt / 1e6)
 
     def _write_playlist(self, segment_files):
-        """segment_files: list of (local_seq, filename, duration, discontinuity_before)"""
-        playlist = os.path.join(self.hls_dir, "stream.m3u8")
-        first_seq = segment_files[0][0]
-        max_dur = max(d for _, _, d, _ in segment_files)
-        lines = [
-            "#EXTM3U",
-            "#EXT-X-VERSION:3",
-            f"#EXT-X-TARGETDURATION:{int(max_dur) + 1}",
-            f"#EXT-X-MEDIA-SEQUENCE:{first_seq}",
-        ]
-        # EXT-X-DISCONTINUITY-SEQUENCE must reflect discontinuities we've
-        # rolled off the window. Track it monotonically from stream start.
-        for i, (_, filename, duration, disc) in enumerate(segment_files):
-            # The first segment in a window can't be "discontinuous" — the
-            # marker only makes sense between segments.
-            if disc and i > 0:
-                lines.append("#EXT-X-DISCONTINUITY")
-            lines.append(f"#EXTINF:{duration:.3f},")
-            lines.append(filename)
-        with open(playlist, "w") as f:
-            f.write("\n".join(lines) + "\n")
+        _write_hls_playlist(self.hls_dir, segment_files)
+
+
+def _write_hls_playlist(hls_dir, segment_files):
+    """segment_files: list of (local_seq, filename, duration, discontinuity_before).
+    Shared by ProxyStream and RelayStream — same local-segment-window ->
+    m3u8 shape regardless of how the segments were produced."""
+    playlist = os.path.join(hls_dir, "stream.m3u8")
+    first_seq = segment_files[0][0]
+    max_dur = max(d for _, _, d, _ in segment_files)
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{int(max_dur) + 1}",
+        f"#EXT-X-MEDIA-SEQUENCE:{first_seq}",
+    ]
+    # EXT-X-DISCONTINUITY-SEQUENCE must reflect discontinuities we've
+    # rolled off the window. Track it monotonically from stream start.
+    for i, (_, filename, duration, disc) in enumerate(segment_files):
+        # The first segment in a window can't be "discontinuous" — the
+        # marker only makes sense between segments.
+        if disc and i > 0:
+            lines.append("#EXT-X-DISCONTINUITY")
+        lines.append(f"#EXTINF:{duration:.3f},")
+        lines.append(filename)
+    with open(playlist, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+class RelayStream:
+    """Continuous raw-stream relay — for sources with no HLS playlist at
+    all: a single uninterrupted MPEG-TS byte stream (e.g. an Xtream Codes
+    `/live/user/pass/id.ts` endpoint). Unlike ProxyStream (which polls an
+    upstream HLS playlist for discrete segment URIs), there's no playlist
+    to poll here — just one persistent HTTP read, self-segmented on disk by
+    plain byte/time cuts. MPEG-TS is self-synchronizing at arbitrary byte
+    offsets (unlike e.g. WebM), so no keyframe/boundary-finding is needed —
+    cutting mid-stream on a timer is safe. No ffmpeg involved: the upstream
+    is already the codec/container a player wants, so this is pure I/O,
+    same "gentle mirror" shape ProxyStream uses for HLS sources.
+
+    Duck-types StreamSession/ProxyStream's public surface (is_running /
+    is_live / stop / last_accessed / started_at / hls_dir) so stream_manager
+    tracks all three session kinds in the same dict."""
+
+    CHUNK_TARGET_SECONDS = 6.0
+    MIN_CHUNK_BYTES = 65536
+    MAX_PEND_BYTES = 8_000_000
+    READ_CHUNK_BYTES = 65536
+    MAX_SEGMENTS_ON_DISK = 10
+
+    def __init__(self, manifest_id, source_url, headers=None, channel_title=""):
+        self.manifest_id = manifest_id
+        self.source_url = source_url
+        self.explicit_headers = dict(headers) if headers else {}
+        self.channel_title = channel_title
+        self.hls_dir = os.path.join(Config.STREAM_DIR, manifest_id)
+        self.started_at = time.time()
+        self.last_accessed = time.time()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._live = False
+        self._session = requests.Session()
+
+    def _upstream_headers(self) -> dict:
+        h = {"User-Agent": _UA}
+        h.update(self.explicit_headers)
+        return h
+
+    def start(self):
+        os.makedirs(self.hls_dir, exist_ok=True)
+        for f in os.listdir(self.hls_dir):
+            if f.endswith(".ts") or f.endswith(".m3u8"):
+                try:
+                    os.remove(os.path.join(self.hls_dir, f))
+                except OSError:
+                    pass
+        self._stop.clear()
+        self.started_at = time.time()
+        self.last_accessed = time.time()
+        self._thread = threading.Thread(
+            target=self._run_loop, daemon=True,
+            name=f"relay-{self.manifest_id}",
+        )
+        self._thread.start()
+        logger.info("[RELAY] Started %s (%s)", self.manifest_id, self.source_url[:80])
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        try:
+            if os.path.isdir(self.hls_dir):
+                for f in os.listdir(self.hls_dir):
+                    if f.endswith(".ts") or f.endswith(".m3u8"):
+                        try:
+                            os.remove(os.path.join(self.hls_dir, f))
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        logger.info("[RELAY] Stopped %s", self.manifest_id)
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_live(self) -> bool:
+        return self._live
+
+    def _run_loop(self):
+        seg_index = 0
+        segment_files: list[tuple[int, str, float, bool]] = []
+        first_failure_at: Optional[float] = None
+
+        while not self._stop.is_set():
+            try:
+                resp = self._session.get(
+                    self.source_url, headers=self._upstream_headers(),
+                    timeout=(10, 60), stream=True,
+                )
+                resp.raise_for_status()
+            except Exception as e:
+                now = time.time()
+                if first_failure_at is None:
+                    first_failure_at = now
+                elapsed = now - first_failure_at
+                logger.warning("[RELAY] %s connect failed (%.1fs of failure): %s",
+                               self.manifest_id, elapsed, e)
+                if elapsed >= MAX_FAILURE_SECONDS:
+                    logger.error("[RELAY] %s bailing — connect errors for %ds",
+                                 self.manifest_id, int(elapsed))
+                    return
+                self._stop.wait(POLL_INTERVAL)
+                continue
+            first_failure_at = None
+
+            buf = bytearray()
+            last_flush = time.time()
+            try:
+                for chunk in resp.iter_content(chunk_size=self.READ_CHUNK_BYTES):
+                    if self._stop.is_set():
+                        break
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    now = time.time()
+                    due = (now - last_flush) >= self.CHUNK_TARGET_SECONDS
+                    forced = len(buf) > self.MAX_PEND_BYTES
+                    if not ((due and len(buf) > self.MIN_CHUNK_BYTES) or forced):
+                        continue
+
+                    filename = f"seg_{seg_index:05d}.ts"
+                    path = os.path.join(self.hls_dir, filename)
+                    with open(path, "wb") as f:
+                        f.write(bytes(buf))
+                    duration = max(0.5, now - last_flush)
+                    segment_files.append((seg_index, filename, duration, False))
+                    seg_index += 1
+                    buf = bytearray()
+                    last_flush = now
+                    self._live = True
+
+                    while len(segment_files) > self.MAX_SEGMENTS_ON_DISK:
+                        _, old, _, _ = segment_files.pop(0)
+                        try:
+                            os.remove(os.path.join(self.hls_dir, old))
+                        except OSError:
+                            pass
+                    _write_hls_playlist(self.hls_dir, segment_files)
+            except Exception as e:
+                logger.warning("[RELAY] %s read interrupted: %s", self.manifest_id, e)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+            # Upstream closed the connection (or errored mid-read) — loop
+            # back and reconnect rather than treating it as fatal. The
+            # MAX_FAILURE_SECONDS bail-out above only fires on repeated
+            # immediate connect failures, not a stream that was healthy and
+            # then dropped once.
+            if not self._stop.is_set():
+                self._stop.wait(1.0)

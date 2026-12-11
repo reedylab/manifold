@@ -21,8 +21,49 @@ logger = logging.getLogger(__name__)
 _streams = {}
 _lock = threading.Lock()
 
+# Per-source concurrency tracking. Some sources only accept one connection at
+# a time — a second attempt doesn't error cleanly, it kills the first one.
+# Keyed by m3u_source_id, not manifest_id, so unrelated channels sharing a
+# source still contend for the same slot. _manifest_source remembers which
+# source each running manifest's slot belongs to, so stop/cleanup can release
+# it without needing to re-query the DB.
+_source_usage = {}     # source_id -> set of manifest_ids holding a slot
+_manifest_source = {}  # manifest_id -> source_id
+
 MAX_STREAMS = int(os.getenv("MAX_STREAMS", "6"))
 STALE_TIMEOUT = int(os.getenv("STREAM_STALE_TIMEOUT", "300"))
+
+
+def _acquire_source_slot(manifest_id, source_id, max_concurrent):
+    """Reserve a concurrency slot on source_id for manifest_id. Returns True
+    if reserved (or already held by this same manifest_id), False if the
+    source is already at its limit. No-op (always True) if source_id is
+    falsy — manifests with no source association aren't gated."""
+    if not source_id:
+        return True
+    with _lock:
+        held = _source_usage.setdefault(source_id, set())
+        if manifest_id in held:
+            return True
+        if len(held) >= max(1, max_concurrent or 1):
+            return False
+        held.add(manifest_id)
+        _manifest_source[manifest_id] = source_id
+        return True
+
+
+def _release_source_slot_locked(manifest_id):
+    """Same as _release_source_slot but assumes the caller already holds
+    _lock (threading.Lock isn't reentrant, so callers already inside a
+    `with _lock:` block must use this instead)."""
+    source_id = _manifest_source.pop(manifest_id, None)
+    if source_id and source_id in _source_usage:
+        _source_usage[source_id].discard(manifest_id)
+
+
+def _release_source_slot(manifest_id):
+    with _lock:
+        _release_source_slot_locked(manifest_id)
 
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -344,6 +385,7 @@ class StreamManagerService:
                 return False
             if not s.is_running:
                 del _streams[manifest_id]
+                _release_source_slot_locked(manifest_id)
                 return False
             return True
 
@@ -361,7 +403,8 @@ class StreamManagerService:
                 s.last_accessed = time.time()
 
     @staticmethod
-    def start_stream(manifest_id, source_url, headers=None, channel_title=""):
+    def start_stream(manifest_id, source_url, headers=None, channel_title="",
+                      source_id=None, max_concurrent_streams=1):
         if StreamManagerService.is_running(manifest_id):
             StreamManagerService.touch(manifest_id)
             return True
@@ -370,6 +413,9 @@ class StreamManagerService:
             if active >= MAX_STREAMS:
                 logger.warning("Max streams (%d)", MAX_STREAMS)
                 return False
+        if not _acquire_source_slot(manifest_id, source_id, max_concurrent_streams):
+            logger.warning("Source %s at capacity, refusing to start %s", source_id, manifest_id)
+            return False
 
         session = StreamSession(manifest_id, channel_title)
         session.start(source_url, headers)
@@ -384,13 +430,15 @@ class StreamManagerService:
             if not session.is_running:
                 with _lock:
                     _streams.pop(manifest_id, None)
+                _release_source_slot(manifest_id)
                 return False
             time.sleep(0.5)
         logger.warning("Playlist not ready after 10s: %s", manifest_id)
         return True
 
     @staticmethod
-    def start_proxy(manifest_id, source_url, headers=None, channel_title=""):
+    def start_proxy(manifest_id, source_url, headers=None, channel_title="",
+                     source_id=None, max_concurrent_streams=1):
         """Proxy-mode variant of start_stream: spins up a segment poller
         instead of an ffmpeg HLS pipeline. Same _streams dict, same cleanup
         paths — ProxyStream duck-types StreamSession's public surface."""
@@ -403,6 +451,9 @@ class StreamManagerService:
             if active >= MAX_STREAMS:
                 logger.warning("Max streams (%d)", MAX_STREAMS)
                 return False
+        if not _acquire_source_slot(manifest_id, source_id, max_concurrent_streams):
+            logger.warning("Source %s at capacity, refusing to start %s", source_id, manifest_id)
+            return False
 
         session = ProxyStream(manifest_id, source_url, headers, channel_title)
         session.start()
@@ -417,15 +468,56 @@ class StreamManagerService:
             if not session.is_running:
                 with _lock:
                     _streams.pop(manifest_id, None)
+                _release_source_slot(manifest_id)
                 return False
             time.sleep(0.5)
         logger.warning("Proxy playlist not ready after 15s: %s", manifest_id)
         return True
 
     @staticmethod
+    def start_relay(manifest_id, source_url, headers=None, channel_title="",
+                     source_id=None, max_concurrent_streams=1):
+        """Relay-mode variant: for sources with no HLS playlist at all, just
+        a continuous raw stream (see proxy_stream.py's RelayStream). Same
+        _streams dict, same cleanup paths, same source-slot gate as
+        start_stream/start_proxy — RelayStream duck-types the same surface."""
+        from manifold.services.proxy_stream import RelayStream
+        if StreamManagerService.is_running(manifest_id):
+            StreamManagerService.touch(manifest_id)
+            return True
+        with _lock:
+            active = sum(1 for s in _streams.values() if s.is_running)
+            if active >= MAX_STREAMS:
+                logger.warning("Max streams (%d)", MAX_STREAMS)
+                return False
+        if not _acquire_source_slot(manifest_id, source_id, max_concurrent_streams):
+            logger.warning("Source %s at capacity, refusing to start %s", source_id, manifest_id)
+            return False
+
+        session = RelayStream(manifest_id, source_url, headers, channel_title)
+        session.start()
+        with _lock:
+            _streams[manifest_id] = session
+
+        playlist = StreamManagerService.playlist_path(manifest_id)
+        for _ in range(30):
+            if os.path.isfile(playlist) and os.path.getsize(playlist) > 0:
+                logger.info("Relay stream ready: %s", manifest_id)
+                return True
+            if not session.is_running:
+                with _lock:
+                    _streams.pop(manifest_id, None)
+                _release_source_slot(manifest_id)
+                return False
+            time.sleep(0.5)
+        logger.warning("Relay playlist not ready after 15s: %s", manifest_id)
+        return True
+
+    @staticmethod
     def stop_stream(manifest_id):
         with _lock:
             s = _streams.pop(manifest_id, None)
+        _release_source_slot(manifest_id)
         if s:
             s.stop()
             logger.info("Stopped stream %s", manifest_id)

@@ -18,6 +18,19 @@ class M3uSource(Base):
     # When true, newly-ingested channels from this source are created active.
     # Existing channels are untouched so manual deactivations stick.
     auto_activate = Column(Boolean, default=False, nullable=False)
+    # How many streams this source can serve at once. Most sources only
+    # support one concurrent connection — a second attempt kills the first
+    # rather than erroring cleanly, so this is enforced before ever opening
+    # a second connection (see stream_manager.py's source concurrency gate).
+    max_concurrent_streams = Column(Integer, default=1, nullable=False)
+    # "m3u" (default): url is a playlist to fetch and parse. "xtream_api":
+    # url is a server base URL, and the channel list is instead pulled via
+    # the Xtream JSON API (player_api.php) using xtream_username/password —
+    # some panels firewall the plain M3U-text endpoint while leaving the
+    # JSON API and actual stream delivery open.
+    source_type = Column(String, default="m3u", nullable=False)
+    xtream_username = Column(String, nullable=True)
+    xtream_password = Column(String, nullable=True)
     channel_count = Column(Integer, default=0)
     last_ingested_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

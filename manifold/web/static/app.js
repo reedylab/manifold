@@ -763,28 +763,57 @@ function renderM3uSources(){
 
 // Add / Edit source modal
 let _editingM3uSourceId = null;
+function _applySourceTypeVisibility(){
+  const isXtream = $("#add-source-type").value === "xtream_api";
+  $("#add-source-m3u-fields").classList.toggle("hidden", isXtream);
+  $("#add-source-xtream-fields").classList.toggle("hidden", !isXtream);
+}
+$("#add-source-type").addEventListener("change", ()=>{
+  _applySourceTypeVisibility();
+  // Xtream's /live/.../id.ts endpoints are a continuous raw stream, not an
+  // HLS playlist — "proxy" mode silently never produces a segment against
+  // one (it polls expecting #EXTINF lines). Default new Xtream sources to
+  // "relay" so this doesn't bite again; still just a default, editable.
+  if($("#add-source-type").value === "xtream_api" && !_editingM3uSourceId){
+    $("#add-source-stream-mode").value = "relay";
+  }
+});
+
 function openAddSourceModal(){
   _editingM3uSourceId = null;
   $("#add-source-modal-title").textContent = "Add M3U Source";
   $("#add-source-save").textContent = "Add";
   $("#add-source-name").value = "";
+  $("#add-source-type").value = "m3u";
   $("#add-source-url").value = "";
+  $("#add-source-xtream-url").value = "";
+  $("#add-source-xtream-username").value = "";
+  $("#add-source-xtream-password").value = "";
   $("#add-source-stream-mode").value = "passthrough";
+  $("#add-source-max-concurrent").value = 1;
   $("#add-source-auto-activate").checked = false;
   $("#file-browser").classList.add("hidden");
+  _applySourceTypeVisibility();
   $("#add-source-modal").classList.remove("hidden");
 }
 function openEditSourceModal(sourceId){
   const s = m3uSources.find(x => x.id === sourceId);
   if(!s){ toast("Source not found", "error"); return; }
   _editingM3uSourceId = sourceId;
+  const isXtream = (s.source_type || "m3u") === "xtream_api";
   $("#add-source-modal-title").textContent = "Edit M3U Source";
   $("#add-source-save").textContent = "Save";
   $("#add-source-name").value = s.name || "";
-  $("#add-source-url").value = s.url || "";
+  $("#add-source-type").value = isXtream ? "xtream_api" : "m3u";
+  $("#add-source-url").value = isXtream ? "" : (s.url || "");
+  $("#add-source-xtream-url").value = isXtream ? (s.url || "") : "";
+  $("#add-source-xtream-username").value = s.xtream_username || "";
+  $("#add-source-xtream-password").value = s.xtream_password || "";
   $("#add-source-stream-mode").value = s.stream_mode || "passthrough";
+  $("#add-source-max-concurrent").value = s.max_concurrent_streams || 1;
   $("#add-source-auto-activate").checked = !!s.auto_activate;
   $("#file-browser").classList.add("hidden");
+  _applySourceTypeVisibility();
   $("#add-source-modal").classList.remove("hidden");
 }
 function closeAddSourceModal(){
@@ -867,20 +896,33 @@ $("#add-epg-source-browse").addEventListener("click", ()=> toggleFileBrowser(_EP
 
 $("#add-source-save").addEventListener("click", async ()=>{
   const name = $("#add-source-name").value.trim();
-  const url = $("#add-source-url").value.trim();
+  const source_type = $("#add-source-type").value;
+  const isXtream = source_type === "xtream_api";
+  const url = isXtream ? $("#add-source-xtream-url").value.trim() : $("#add-source-url").value.trim();
+  const xtream_username = $("#add-source-xtream-username").value.trim();
+  const xtream_password = $("#add-source-xtream-password").value.trim();
   const stream_mode = $("#add-source-stream-mode").value;
+  const max_concurrent_streams = parseInt($("#add-source-max-concurrent").value, 10) || 1;
   const auto_activate = $("#add-source-auto-activate").checked;
   if(!name || !url){
-    toast("Name and URL are required", "error");
+    toast(isXtream ? "Name and Server URL are required" : "Name and URL are required", "error");
+    return;
+  }
+  if(isXtream && (!xtream_username || !xtream_password)){
+    toast("Username and password are required for Xtream API sources", "error");
     return;
   }
   let res;
   if(_editingM3uSourceId){
-    res = await apiPut(`/m3u-sources/${_editingM3uSourceId}`, {name, url, stream_mode, auto_activate});
+    res = await apiPut(`/m3u-sources/${_editingM3uSourceId}`, {
+      name, url, stream_mode, auto_activate, source_type, max_concurrent_streams,
+      xtream_username: isXtream ? xtream_username : "",
+      xtream_password: isXtream ? xtream_password : "",
+    });
   } else {
-    res = await apiPost("/m3u-sources", {name, url});
-    if(!res.error && res.id && (stream_mode !== "passthrough" || auto_activate)){
-      await apiPut(`/m3u-sources/${res.id}`, {stream_mode, auto_activate});
+    res = await apiPost("/m3u-sources", {name, url, source_type, xtream_username, xtream_password});
+    if(!res.error && res.id && (stream_mode !== "passthrough" || auto_activate || max_concurrent_streams !== 1)){
+      await apiPut(`/m3u-sources/${res.id}`, {stream_mode, auto_activate, max_concurrent_streams});
     }
   }
   if(res.error){
