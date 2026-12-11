@@ -837,6 +837,7 @@ function openAddSourceModal(){
   $("#add-source-stream-mode").value = "passthrough";
   $("#add-source-max-concurrent").value = 1;
   $("#add-source-auto-activate").checked = false;
+  $("#add-source-per-channel-epg").checked = false;
   $("#file-browser").classList.add("hidden");
   _applySourceTypeVisibility();
   $("#add-source-modal").classList.remove("hidden");
@@ -857,6 +858,7 @@ function openEditSourceModal(sourceId){
   $("#add-source-stream-mode").value = s.stream_mode || "passthrough";
   $("#add-source-max-concurrent").value = s.max_concurrent_streams || 1;
   $("#add-source-auto-activate").checked = !!s.auto_activate;
+  $("#add-source-per-channel-epg").checked = !!s.per_channel_epg;
   $("#file-browser").classList.add("hidden");
   _applySourceTypeVisibility();
   $("#add-source-modal").classList.remove("hidden");
@@ -949,6 +951,7 @@ $("#add-source-save").addEventListener("click", async ()=>{
   const stream_mode = $("#add-source-stream-mode").value;
   const max_concurrent_streams = parseInt($("#add-source-max-concurrent").value, 10) || 1;
   const auto_activate = $("#add-source-auto-activate").checked;
+  const per_channel_epg = $("#add-source-per-channel-epg").checked;
   if(!name || !url){
     toast(isXtream ? "Name and Server URL are required" : "Name and URL are required", "error");
     return;
@@ -960,14 +963,14 @@ $("#add-source-save").addEventListener("click", async ()=>{
   let res;
   if(_editingM3uSourceId){
     res = await apiPut(`/m3u-sources/${_editingM3uSourceId}`, {
-      name, url, stream_mode, auto_activate, source_type, max_concurrent_streams,
+      name, url, stream_mode, auto_activate, source_type, max_concurrent_streams, per_channel_epg,
       xtream_username: isXtream ? xtream_username : "",
       xtream_password: isXtream ? xtream_password : "",
     });
   } else {
     res = await apiPost("/m3u-sources", {name, url, source_type, xtream_username, xtream_password});
-    if(!res.error && res.id && (stream_mode !== "passthrough" || auto_activate || max_concurrent_streams !== 1)){
-      await apiPut(`/m3u-sources/${res.id}`, {stream_mode, auto_activate, max_concurrent_streams});
+    if(!res.error && res.id && (stream_mode !== "passthrough" || auto_activate || max_concurrent_streams !== 1 || per_channel_epg)){
+      await apiPut(`/m3u-sources/${res.id}`, {stream_mode, auto_activate, max_concurrent_streams, per_channel_epg});
     }
   }
   if(res.error){
@@ -1078,12 +1081,25 @@ function renderEpgSources(){
 
 // Add / Edit EPG Source modal
 let _editingEpgSourceId = null;
+let _epgModalM3uSources = [];
 async function _populateEpgM3uDropdown(selectedId){
-  const sources = await api("/m3u-sources");
+  _epgModalM3uSources = await api("/m3u-sources");
   const sel = $("#add-epg-source-m3u");
   sel.innerHTML = '<option value="">-- Select M3U Source --</option>' +
-    sources.map(s=>`<option value="${s.id}" ${s.id===selectedId?"selected":""}>${s.name}</option>`).join("");
+    _epgModalM3uSources.map(s=>`<option value="${s.id}" ${s.id===selectedId?"selected":""}>${s.name}</option>`).join("");
 }
+// Any linked M3U source already carries its own Xtream API credentials when
+// that's how it's configured — reuse those to build the EPG URL instead of
+// asking for them a second time. Generic: works for any source of that
+// type, nothing provider-specific.
+$("#add-epg-source-m3u").addEventListener("change", ()=>{
+  const sel = $("#add-epg-source-m3u");
+  const s = _epgModalM3uSources.find(x=>x.id === sel.value);
+  if(s && s.source_type === "xtream_api" && s.xtream_username && s.xtream_password){
+    $("#add-epg-source-url").value = `${s.url}/xmltv.php?username=${s.xtream_username}&password=${s.xtream_password}`;
+    if(!$("#add-epg-source-name").value.trim()) $("#add-epg-source-name").value = s.name;
+  }
+});
 async function openAddEpgSourceModal(){
   _editingEpgSourceId = null;
   $("#add-epg-source-modal-title").textContent = "Add EPG Source";

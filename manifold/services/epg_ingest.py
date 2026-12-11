@@ -78,7 +78,10 @@ class EpgIngestService:
     @staticmethod
     def ingest_all() -> dict:
         with get_session() as session:
-            sources = session.query(EpgSource).all()
+            # "per_channel" rows are auto-managed by the scoped per-channel
+            # EPG path (epg_scoped.py) on its own refresh cycle — url is a
+            # sentinel there, not a real feed to fetch here.
+            sources = session.query(EpgSource).filter(EpgSource.source_type == "xmltv").all()
             source_list = [(s.id,) for s in sources]
 
         if not source_list:
@@ -104,28 +107,10 @@ class EpgIngestService:
 
         logger.info("Ingesting EPG source: %s (%s)", source_name, source_url)
 
-        # Fetch the XMLTV data — local file or remote URL
-        try:
-            if source_url.startswith("/") or source_url.startswith("file://"):
-                file_path = source_url.replace("file://", "")
-                with open(file_path, "rb") as f:
-                    content = f.read()
-            else:
-                r = requests.get(source_url, headers={"User-Agent": USER_AGENT}, timeout=60)
-                r.raise_for_status()
-                content = r.content
-        except Exception as e:
-            logger.error("Failed to fetch EPG %s: %s", source_url, e)
-            return {"error": str(e), "channels": 0}
-
-        # Parse XMLTV
-        try:
-            root = etree.fromstring(content)
-        except Exception as e:
-            logger.error("Failed to parse XMLTV from %s: %s", source_url, e)
-            return {"error": f"XML parse error: {e}", "channels": 0}
-
-        # Build lookup: tvg-ids that exist in manifests for this M3U source
+        # Build lookup: tvg-ids that exist in manifests for this M3U source —
+        # needed before parsing so the streaming parse below can filter as
+        # it goes rather than building structures for every channel in the
+        # feed and discarding most of them afterward.
         with get_session() as session:
             manifest_rows = (
                 session.query(Manifest.tvg_id, Manifest.title)
@@ -133,6 +118,14 @@ class EpgIngestService:
                     Manifest.m3u_source_id == m3u_source_id,
                     Manifest.tvg_id.isnot(None),
                     Manifest.tvg_id != "",
+                    # Only channels actually in use. A source with a huge
+                    # catalog we've only cherry-picked a handful of active
+                    # channels from (or none at all directly — just as
+                    # fallback-chain candidates) would otherwise match EPG
+                    # for thousands of channels nothing ever reads, storing
+                    # guide data for free-floating candidates no combo or
+                    # direct channel currently resolves to.
+                    Manifest.active == True,
                 )
                 .all()
             )
@@ -141,28 +134,67 @@ class EpgIngestService:
 
         logger.info("Found %d channels with tvg-id in M3U source", len(tvg_to_title))
 
-        # Parse XMLTV channels (with icon URLs)
-        xmltv_channels = {}  # channel_id -> (display_name, icon_url)
-        for chan_el in root.findall(".//channel"):
-            channel_id = chan_el.get("id", "").strip()
-            if not channel_id:
-                continue
-            display_name_el = chan_el.find("display-name")
-            display_name = display_name_el.text.strip() if display_name_el is not None and display_name_el.text else channel_id
-            icon_el = chan_el.find("icon")
-            icon_url = icon_el.get("src", "").strip() if icon_el is not None else None
-            xmltv_channels[channel_id] = (display_name, icon_url)
+        # Fetch + parse. Streamed on both ends: the response body is read
+        # incrementally (not buffered into one big bytes object) and fed
+        # through iterparse, which emits one element at a time rather than
+        # building the whole document as an in-memory tree — a feed with a
+        # large global catalog (most channels irrelevant to this source)
+        # would otherwise force materializing the entire thing just to
+        # extract a handful of matched channels. channel/programme elements
+        # not in tvg_to_title are dropped immediately, before any string
+        # work (etree.tostring) is done on them, and every element is
+        # cleared after use so parsed-and-discarded nodes don't pile up.
+        xmltv_channels = {}  # channel_id -> (display_name, icon_url), matched only
+        programmes_by_channel = {}  # channel_id -> [programme xml fragments], matched only
+        response = None
+        try:
+            if source_url.startswith("/") or source_url.startswith("file://"):
+                file_path = source_url.replace("file://", "")
+                stream = open(file_path, "rb")
+            else:
+                response = requests.get(source_url, headers={"User-Agent": USER_AGENT},
+                                         timeout=60, stream=True)
+                response.raise_for_status()
+                response.raw.decode_content = True
+                stream = response.raw
 
-        # Parse programmes grouped by channel
-        programmes_by_channel = {}
-        for prog_el in root.findall(".//programme"):
-            channel_id = prog_el.get("channel", "").strip()
-            if not channel_id:
-                continue
-            prog_xml = etree.tostring(prog_el, encoding="unicode", pretty_print=True)
-            if channel_id not in programmes_by_channel:
-                programmes_by_channel[channel_id] = []
-            programmes_by_channel[channel_id].append(prog_xml)
+            context = etree.iterparse(stream, events=("end",), tag=("channel", "programme"))
+            for _, elem in context:
+                if elem.tag == "channel":
+                    channel_id = (elem.get("id") or "").strip()
+                    if channel_id and channel_id in tvg_to_title:
+                        display_name_el = elem.find("display-name")
+                        display_name = (display_name_el.text.strip()
+                                         if display_name_el is not None and display_name_el.text
+                                         else channel_id)
+                        icon_el = elem.find("icon")
+                        icon_url = icon_el.get("src", "").strip() if icon_el is not None else None
+                        xmltv_channels[channel_id] = (display_name, icon_url)
+                else:  # programme
+                    channel_id = (elem.get("channel") or "").strip()
+                    if channel_id and channel_id in tvg_to_title:
+                        prog_xml = etree.tostring(elem, encoding="unicode", pretty_print=True)
+                        programmes_by_channel.setdefault(channel_id, []).append(prog_xml)
+                # Drop the element's content and unlink it from the tree so
+                # libxml2 can actually free the memory — iterparse alone
+                # still leaves a growing skeleton of ancestor/sibling nodes
+                # otherwise.
+                elem.clear()
+                while elem.getprevious() is not None:
+                    del elem.getparent()[0]
+        except Exception as e:
+            logger.error("Failed to fetch/parse EPG %s: %s", source_url, e)
+            return {"error": str(e), "channels": 0}
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
         # Drop any stale Epg rows for this source. A row is stale if its
         # channel_id either (a) no longer appears in the current XMLTV, or

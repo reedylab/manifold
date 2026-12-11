@@ -133,6 +133,15 @@ def ingest_epg_source(source_id: str):
     return result
 
 
+@router.post("/epg-sources/refresh-scoped")
+def refresh_scoped_epg():
+    """Refresh per-channel EPG for combo/direct channels whose candidates
+    have per_channel_epg enabled on their source. Runs automatically on
+    the normal EPG refresh schedule too — this is for an on-demand check."""
+    from manifold.services.epg_scoped import refresh_all
+    return refresh_all()
+
+
 # ── M3U Sources ──────────────────────────────────────────────────────────
 
 @router.get("/m3u-sources")
@@ -189,6 +198,8 @@ def update_m3u_source(source_id: str, data: dict = Body(default={})):
                 source.max_concurrent_streams = max(1, int(data["max_concurrent_streams"]))
             except (TypeError, ValueError):
                 pass
+        if "per_channel_epg" in data:
+            source.per_channel_epg = bool(data["per_channel_epg"])
     return {"ok": True}
 
 

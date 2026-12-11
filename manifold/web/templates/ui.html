@@ -519,6 +519,13 @@
           </label>
           <span class="field-hint">New channels from this source are created active by default. Existing channels unaffected — manual deactivations stick.</span>
         </div>
+        <div class="setting-field">
+          <label class="toggle-label">
+            <input type="checkbox" id="add-source-per-channel-epg">
+            <span>Per-Channel EPG</span>
+          </label>
+          <span class="field-hint">Enable if this source can return one channel's own guide data on request, instead of only a full catalog-wide dump. Used automatically for combo channels with a candidate on this source.</span>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" id="add-source-cancel">Cancel</button>
@@ -555,7 +562,7 @@
           <select id="add-epg-source-m3u" class="filter-status" style="width:100%">
             <option value="">-- Select M3U Source --</option>
           </select>
-          <span class="field-hint">Channels are matched by tvg-id from this M3U source</span>
+          <span class="field-hint">Channels are matched by tvg-id from this M3U source. If it's an Xtream API source, the XMLTV URL above auto-fills from its stored credentials.</span>
         </div>
       </div>
       <div class="modal-footer">

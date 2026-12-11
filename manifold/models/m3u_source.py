@@ -31,6 +31,13 @@ class M3uSource(Base):
     source_type = Column(String, default="m3u", nullable=False)
     xtream_username = Column(String, nullable=True)
     xtream_password = Column(String, nullable=True)
+    # Generic capability flag, not tied to any particular provider: some
+    # sources can return a single channel's own guide data on request
+    # (keyed by that channel's stream id) instead of requiring a full
+    # catalog-wide guide dump just to extract a handful of channels from
+    # it. When enabled, EPG for this source's channels is refreshed that
+    # way instead of needing a dedicated full-dump EPG source at all.
+    per_channel_epg = Column(Boolean, default=False, nullable=False)
     channel_count = Column(Integer, default=0)
     last_ingested_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

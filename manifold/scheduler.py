@@ -127,6 +127,8 @@ def start_scheduler(app):
     def epg_refresh_job():
         try:
             EpgIngestService.ingest_all()
+            from manifold.services.epg_scoped import refresh_all as refresh_scoped_epg
+            refresh_scoped_epg()
             XMLTVGeneratorService.generate()
             _trigger_auto_push()
         except Exception as e:

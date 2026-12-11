@@ -208,6 +208,7 @@ class M3uIngestService:
                     "xtream_username": r.xtream_username,
                     "xtream_password": r.xtream_password,
                     "max_concurrent_streams": r.max_concurrent_streams or 1,
+                    "per_channel_epg": bool(r.per_channel_epg),
                 }
                 for r in rows
             ]

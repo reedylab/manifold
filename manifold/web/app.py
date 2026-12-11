@@ -89,11 +89,20 @@ async def lifespan(app: FastAPI):
             if "xtream_password" not in m3u_cols:
                 conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN xtream_password VARCHAR"))
                 conn.commit()
+            if "per_channel_epg" not in m3u_cols:
+                conn.execute(text("ALTER TABLE m3u_sources ADD COLUMN per_channel_epg BOOLEAN DEFAULT FALSE NOT NULL"))
+                conn.commit()
 
         if "epg" in tables:
             epg_cols = [c["name"] for c in insp.get_columns("epg")]
             if "epg_source_id" not in epg_cols or "icon_url" not in epg_cols:
                 conn.execute(text("DROP TABLE epg CASCADE"))
+                conn.commit()
+
+        if "epg_sources" in tables:
+            epg_source_cols = [c["name"] for c in insp.get_columns("epg_sources")]
+            if "source_type" not in epg_source_cols:
+                conn.execute(text("ALTER TABLE epg_sources ADD COLUMN source_type VARCHAR DEFAULT 'xmltv' NOT NULL"))
                 conn.commit()
 
     Base.metadata.create_all(engine)
