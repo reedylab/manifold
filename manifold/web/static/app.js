@@ -188,6 +188,51 @@ $("#channels-bulk-deactivate").addEventListener("click", async ()=>{
   loadChannels();
 });
 
+$("#channels-bulk-combo").addEventListener("click", ()=>{
+  const ids = $$("input[data-bulk-channels]:checked").map(cb=>cb.dataset.bulkChannels);
+  if(ids.length < 2){ toast("Select at least 2 channels to combine", "error"); return; }
+  openComboChannelModal(ids);
+});
+
+function openComboChannelModal(ids){
+  const picked = channels.filter(c=>ids.includes(c.id));
+  const modal = document.createElement("div");
+  modal.className = "modal-overlay";
+  modal.innerHTML = `<div class="modal-content">
+    <h3>Create Combo Channel</h3>
+    <p class="field-hint" style="margin:0 0 14px">Treats these ${picked.length} channels as one — tried in order, falling back to the next if the current one isn't working.</p>
+
+    <div class="setting-field" style="margin-bottom:14px">
+      <label>Name</label>
+      <input type="text" id="combo-name-input" placeholder="e.g. ESPN">
+    </div>
+
+    <div class="setting-field" style="margin-bottom:14px">
+      <label>Candidates (in fallback order)</label>
+      <div class="chip-row">${picked.map(c=>`<span class="chip">${c.title}</span>`).join("")}</div>
+    </div>
+
+    <div class="modal-actions">
+      <button class="btn" id="combo-cancel">Cancel</button>
+      <button class="btn btn-primary" id="combo-create">Create</button>
+    </div>
+  </div>`;
+  document.body.appendChild(modal);
+
+  const close = ()=> modal.remove();
+  modal.addEventListener("click", (e)=>{ if(e.target === modal) close(); });
+  modal.querySelector("#combo-cancel").addEventListener("click", close);
+  modal.querySelector("#combo-create").addEventListener("click", async ()=>{
+    const name = modal.querySelector("#combo-name-input").value.trim();
+    if(!name){ toast("Name required", "error"); return; }
+    const res = await apiPost("/channels/bulk-create-combo", {ids, name});
+    if(res && res.error){ toast(res.error, "error"); return; }
+    toast(`Created combo channel "${name}"`, "success");
+    close();
+    loadChannels();
+  });
+}
+
 async function loadChannels(){
   channels = await api("/channels");
   _populateChannelFilters();

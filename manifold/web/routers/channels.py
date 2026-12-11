@@ -1,7 +1,11 @@
 """Channels router — CRUD endpoints for channel management."""
 
+import hashlib
+import uuid
+
 from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 
 from manifold.services.channel_manager import ChannelManagerService
 from manifold.database import get_session
@@ -147,3 +151,47 @@ def bulk_deactivate_channels(data: dict = Body(default={})):
             synchronize_session="fetch",
         )
     return {"ok": True, "deactivated": deactivated}
+
+
+@router.post("/channels/bulk-create-combo")
+def bulk_create_combo_channel(data: dict = Body(default={})):
+    """Create one combo channel backed by an ordered list of real candidate
+    manifests. The combo has no stream of its own — at play time it resolves
+    to whichever candidate is currently reachable (see
+    manifold/services/combo_stream.py), trying them in the order given here.
+    """
+    ids = data.get("ids", [])
+    name = (data.get("name") or "").strip()
+    if len(ids) < 2:
+        return JSONResponse({"error": "at least 2 candidate ids required"}, status_code=400)
+    if not name:
+        return JSONResponse({"error": "name required"}, status_code=400)
+
+    combo_id = str(uuid.uuid4())
+    placeholder_url = f"combo://{combo_id}"
+    url_hash = hashlib.md5(placeholder_url.encode("utf-8")).hexdigest()
+
+    try:
+        with get_session() as session:
+            found = session.query(Manifest.id).filter(Manifest.id.in_(ids)).count()
+            if found != len(set(ids)):
+                return JSONResponse({"error": "one or more candidate ids not found"}, status_code=400)
+            combo = Manifest(
+                id=combo_id,
+                url=placeholder_url,
+                url_hash=url_hash,
+                kind="combo",
+                requires_headers=False,
+                is_drm=False,
+                title=name,
+                tags=["live"],
+                active=True,
+                activation_mode="force_on",
+                combo_candidate_ids=list(ids),
+            )
+            session.add(combo)
+    except IntegrityError:
+        return JSONResponse(
+            {"error": f"a channel named '{name}' already exists"}, status_code=400
+        )
+    return {"ok": True, "id": combo_id}

@@ -31,6 +31,12 @@ async def lifespan(app: FastAPI):
     with engine.connect() as conn:
         tables = insp.get_table_names()
 
+        # New enum values must be committed before any row can use them, so
+        # this runs as its own statement ahead of the column-check blocks.
+        if "manifests" in tables:
+            conn.execute(text("ALTER TYPE manifest_kind ADD VALUE IF NOT EXISTS 'combo'"))
+            conn.commit()
+
         if "manifests" in tables:
             manifest_cols = [c["name"] for c in insp.get_columns("manifests")]
             for col, coltype in [
@@ -43,6 +49,7 @@ async def lifespan(app: FastAPI):
                 ("title_override", "VARCHAR"),
                 ("stale_since", "TIMESTAMPTZ"),
                 ("primary_tag", "VARCHAR"),
+                ("combo_candidate_ids", "JSONB DEFAULT '[]'::jsonb"),
             ]:
                 if col not in manifest_cols:
                     conn.execute(text(f"ALTER TABLE manifests ADD COLUMN {col} {coltype}"))

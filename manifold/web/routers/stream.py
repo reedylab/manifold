@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MANIFEST_ID_RE = re.compile(r"^[a-f0-9-]+$")
+PLAYLIST_SUFFIX_RE = re.compile(r"\.m3u8?(\?|$)", re.I)
 CHUNK = 16384
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -30,40 +31,78 @@ def stream_playlist(manifest_id: str, src: str = Query(default=None)):
         return _proxy_m3u8(manifest_id, src)
 
     with get_session() as session:
-        m = (
-            session.query(
-                Manifest.url, Manifest.headers, Manifest.title,
-                M3uSource.stream_mode,
-            )
-            .outerjoin(M3uSource, Manifest.m3u_source_id == M3uSource.id)
+        kind_row = (
+            session.query(Manifest.kind)
             .filter(Manifest.id == manifest_id)
             .first()
         )
-    if not m:
-        raise HTTPException(status_code=404)
-    url, headers, title, stream_mode = m
-    stream_mode = stream_mode or "passthrough"
+    if kind_row and kind_row[0] == "combo":
+        from manifold.services.combo_stream import resolve_combo
+        resolved = resolve_combo(manifest_id)
+        if not resolved:
+            raise HTTPException(status_code=502)
+        target_id, url, headers, title, stream_mode, source_id, max_concurrent = resolved
+    else:
+        with get_session() as session:
+            m = (
+                session.query(
+                    Manifest.url, Manifest.headers, Manifest.title,
+                    M3uSource.stream_mode, M3uSource.id, M3uSource.max_concurrent_streams,
+                )
+                .outerjoin(M3uSource, Manifest.m3u_source_id == M3uSource.id)
+                .filter(Manifest.id == manifest_id)
+                .first()
+            )
+        if not m:
+            raise HTTPException(status_code=404)
+        url, headers, title, stream_mode, source_id, max_concurrent = m
+        stream_mode = stream_mode or "passthrough"
+        target_id = manifest_id
 
     if stream_mode == "ffmpeg":
-        StreamManagerService.touch(manifest_id)
-        if not StreamManagerService.is_running(manifest_id):
-            StreamManagerService.start_stream(manifest_id, url, headers, channel_title=title or "")
-        playlist = StreamManagerService.playlist_path(manifest_id)
+        StreamManagerService.touch(target_id)
+        if not StreamManagerService.is_running(target_id):
+            StreamManagerService.start_stream(target_id, url, headers, channel_title=title or "",
+                                               source_id=source_id, max_concurrent_streams=max_concurrent or 1)
+        playlist = StreamManagerService.playlist_path(target_id)
         if os.path.isfile(playlist):
-            return _serve_local_playlist(manifest_id, playlist)
-        return _proxy_m3u8(manifest_id, url)
+            return _serve_local_playlist(target_id, playlist)
+        if PLAYLIST_SUFFIX_RE.search(url):
+            return _proxy_m3u8(target_id, url)
+        raise HTTPException(status_code=503)
+    elif stream_mode == "relay":
+        # No upstream playlist exists at all for this mode (a continuous
+        # raw stream, e.g. an Xtream /live/.../id.ts endpoint) — there's
+        # nothing to single-shot proxy while waiting, just wait for the
+        # local segmenter.
+        StreamManagerService.touch(target_id)
+        if not StreamManagerService.is_running(target_id):
+            StreamManagerService.start_relay(target_id, url, headers, channel_title=title or "",
+                                              source_id=source_id, max_concurrent_streams=max_concurrent or 1)
+        playlist = StreamManagerService.playlist_path(target_id)
+        if os.path.isfile(playlist):
+            return _serve_local_playlist(target_id, playlist)
+        raise HTTPException(status_code=503)
     elif stream_mode == "proxy":
-        StreamManagerService.touch(manifest_id)
-        if not StreamManagerService.is_running(manifest_id):
-            StreamManagerService.start_proxy(manifest_id, url, headers, channel_title=title or "")
-        playlist = StreamManagerService.playlist_path(manifest_id)
+        StreamManagerService.touch(target_id)
+        if not StreamManagerService.is_running(target_id):
+            StreamManagerService.start_proxy(target_id, url, headers, channel_title=title or "",
+                                              source_id=source_id, max_concurrent_streams=max_concurrent or 1)
+        playlist = StreamManagerService.playlist_path(target_id)
         if os.path.isfile(playlist):
-            return _serve_local_playlist(manifest_id, playlist)
+            return _serve_local_playlist(target_id, playlist)
         # No filler in proxy mode — if the first segment hasn't landed yet,
         # fall through to the request-time proxy for this single playlist hit.
-        return _proxy_m3u8(manifest_id, url)
+        # Only valid when the source itself is a playlist resource — a raw
+        # continuous stream (e.g. a plain .ts endpoint) has no m3u8 text to
+        # parse, and trying crashes (_proxy_m3u8 would treat raw video bytes
+        # as playlist lines). The local segmenter is still running in the
+        # background regardless; the client's next poll picks it up once ready.
+        if PLAYLIST_SUFFIX_RE.search(url):
+            return _proxy_m3u8(target_id, url)
+        raise HTTPException(status_code=503)
     else:
-        return _proxy_m3u8(manifest_id, url)
+        return _proxy_m3u8(target_id, url)
 
 
 @router.get("/{manifest_id}/{segment:path}")

@@ -37,6 +37,8 @@ class ChannelManagerService:
                     Manifest.primary_tag,
                     Manifest.activation_mode,
                     Manifest.channel_number_pinned,
+                    Manifest.kind,
+                    Manifest.combo_candidate_ids,
                 )
                 .outerjoin(M3uSource, Manifest.m3u_source_id == M3uSource.id)
                 .outerjoin(
@@ -80,6 +82,8 @@ class ChannelManagerService:
                 "primary_tag": row[14],
                 "activation_mode": row[15],
                 "channel_number_pinned": bool(row[16]),
+                "kind": row[17],
+                "combo_candidate_ids": row[18] or [],
             })
         return channels
 
@@ -148,6 +152,8 @@ class ChannelManagerService:
             if "title_override" in data:
                 val = data["title_override"]
                 m.title_override = val if val else None
+            if "combo_candidate_ids" in data and m.kind == "combo":
+                m.combo_candidate_ids = list(data["combo_candidate_ids"] or [])
         return True
 
     @staticmethod

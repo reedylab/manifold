@@ -48,7 +48,7 @@ class Manifest(Base):
     url_hash = Column(String(32), nullable=False)
     source_domain = Column(String, index=True)
     mime = Column(String)
-    kind = Column(Enum("master", "media", name="manifest_kind"), nullable=False)
+    kind = Column(Enum("master", "media", "combo", name="manifest_kind"), nullable=False)
     headers = Column(JSONB, default=dict)
     requires_headers = Column(Boolean, default=False, nullable=False)
     body = Column(Text)
@@ -66,6 +66,11 @@ class Manifest(Base):
     stale_since = Column(DateTime(timezone=True), nullable=True)  # When channel disappeared from M3U source
     tags = Column(JSONB, default=list)
     primary_tag = Column(String, nullable=True, index=True)
+    # Ordered list of real Manifest ids this channel resolves across, in
+    # preference order. Only meaningful when kind == "combo" — see
+    # manifold/services/combo_stream.py for how a combo channel's stream is
+    # resolved to one of these at play time.
+    combo_candidate_ids = Column(JSONB, default=list)
     event_end_at = Column(DateTime(timezone=True))
     active = Column(Boolean, default=True)
     activation_mode = Column(String, nullable=False, default="auto", index=True)
