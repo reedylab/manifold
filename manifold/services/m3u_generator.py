@@ -44,6 +44,7 @@ class M3UGeneratorService:
                     Manifest.logo_cached,
                     Manifest.channel_number,
                     Manifest.title_override,
+                    Manifest.kind,
                     M3uSource.stream_mode,
                 )
                 .outerjoin(M3uSource, Manifest.m3u_source_id == M3uSource.id)
@@ -64,7 +65,7 @@ class M3UGeneratorService:
         seen = set()
         lines = ["#EXTM3U"]
         for row in rows:
-            manifest_id, url, title, tvg_id, tags, logo_cached, channel_number, title_override, stream_mode = row
+            manifest_id, url, title, tvg_id, tags, logo_cached, channel_number, title_override, kind, stream_mode = row
             if manifest_id in seen:
                 continue
             seen.add(manifest_id)
@@ -74,7 +75,11 @@ class M3UGeneratorService:
             # apps (e.g. channelarr) hit the source stream without manifold
             # proxying or encoding anything. Only ffmpeg mode needs to route
             # through manifold's stream router for HLS segmentation + filler.
-            if (stream_mode or "passthrough") == "passthrough":
+            # A combo manifest has no m3u_source_id of its own (it references
+            # multiple candidates' sources), so the join above always comes
+            # back with stream_mode=NULL for it — it must always resolve
+            # through manifold's own router, never emit its placeholder url.
+            if kind != "combo" and (stream_mode or "passthrough") == "passthrough":
                 stream_url = url
             else:
                 stream_url = f"http://{manifold_host}:{manifold_port}/stream/{manifest_id}.m3u8"
