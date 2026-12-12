@@ -19,4 +19,5 @@ class Program(Base):
     is_refresh = Column(Boolean, default=False, nullable=False)
     channels = Column(JSONB, default=list, nullable=False)
     extra_keywords = Column(Text, nullable=True)
+    last_attempted_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

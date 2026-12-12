@@ -11,6 +11,7 @@ import re
 import time
 import threading
 import urllib.parse
+from datetime import datetime, timedelta
 
 import requests
 from lxml import etree
@@ -23,6 +24,10 @@ from manifold.models.epg import Epg
 logger = logging.getLogger(__name__)
 
 PROGRAM_IMAGE_DIR = os.path.join(Config.DATA_DIR, "program_images")
+
+# Titles that fail every search tier don't get retried on every cycle —
+# wait this long before giving a permanently-unmatchable title another shot.
+RETRY_BACKOFF = timedelta(days=7)
 
 # Noise patterns stripped from EPG programme titles before searching
 NOISE_PATTERNS = [
@@ -164,7 +169,15 @@ class ImageEnricherService:
                 if not prog.is_refresh and os.path.isfile(filepath):
                     return {"cached": True, "downloaded": False, "filename": filename}
 
-                # Refresh requested — re-search
+                # Previously searched, found nothing, and still within the
+                # backoff window — skip re-searching instead of burning API
+                # calls on a title that isn't going to resolve differently.
+                if (not prog.is_refresh and prog.last_attempted_at
+                        and datetime.utcnow() - prog.last_attempted_at < RETRY_BACKOFF):
+                    return {"cached": False, "downloaded": False, "filename": None}
+
+                # Refresh requested, or backoff window elapsed — re-search
+                prog.last_attempted_at = datetime.utcnow()
                 image_url = ImageEnricherService._search_image(cleaned, channel_name)
                 if image_url and ImageEnricherService._download_and_save(image_url, filename):
                     prog.is_refresh = False
@@ -177,6 +190,7 @@ class ImageEnricherService:
             prog = Program(
                 title=cleaned,
                 channels=[channel_name] if channel_name else [],
+                last_attempted_at=datetime.utcnow(),
             )
             session.add(prog)
             session.flush()  # get the id

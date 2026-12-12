@@ -171,8 +171,12 @@ def start_scheduler(app):
                        replace_existing=True)
 
     image_enrichment_hours = int(get_setting("scheduler_image_enrichment_hours", "6") or "6")
+    # Same reasoning as epg_refresh_job below: a plain interval trigger's
+    # first fire is startup + interval, so a restart-prone process may rarely
+    # accumulate enough continuous uptime to ever run this once.
     _scheduler.add_job(image_enrichment_job, "interval", hours=image_enrichment_hours,
                        id="image_enrichment", name="Image Enrichment",
+                       next_run_time=datetime.now() + timedelta(minutes=2),
                        replace_existing=True)
 
     m3u_refresh_hours = int(get_setting("scheduler_m3u_refresh_hours", "4") or "4")

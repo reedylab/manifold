@@ -105,6 +105,12 @@ async def lifespan(app: FastAPI):
                 conn.execute(text("ALTER TABLE epg_sources ADD COLUMN source_type VARCHAR DEFAULT 'xmltv' NOT NULL"))
                 conn.commit()
 
+        if "programs" in tables:
+            program_cols = [c["name"] for c in insp.get_columns("programs")]
+            if "last_attempted_at" not in program_cols:
+                conn.execute(text("ALTER TABLE programs ADD COLUMN last_attempted_at TIMESTAMP"))
+                conn.commit()
+
     Base.metadata.create_all(engine)
 
     start_scheduler(None)
